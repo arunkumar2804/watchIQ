@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+
+# Local SQLite database (contains user data & locally saved API keys)
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Environment variables & secrets
+.env
+.env.local
+.env.*.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/
+.idea/
