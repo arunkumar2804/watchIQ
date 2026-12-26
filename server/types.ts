@@ -167,7 +167,8 @@ export interface ApiStatus {
   omdbConfigured: boolean;
   youtubeConfigured: boolean;
   region: string;
-  database: 'sqlite';
+  database: 'postgres' | 'sqlite';
+  persistent: boolean;
   message: string;
 }
 

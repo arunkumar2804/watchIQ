@@ -96,7 +96,7 @@ export function AuthModal({
                 <div style={{ fontWeight: 700, fontSize: '1.02rem' }}>{user.displayName}</div>
                 <div style={{ color: 'var(--text-muted)', fontSize: '0.86rem' }}>{user.email}</div>
                 <div style={{ color: 'var(--accent-emerald)', fontSize: '0.78rem', marginTop: 4, display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <ShieldCheck size={13} /> Synced to persistent SQLite database
+                  <ShieldCheck size={13} /> Synced to persistent account database
                 </div>
               </div>
             </div>

@@ -1,4 +1,4 @@
-import { getCache, getCacheWithStale, setCache, getSetting } from './db.js';
+import { getCache, getCacheWithStale, getDbInfo, getSetting, setCache } from './db.js';
 import {
   GENRE_ID_TO_NAME,
   GENRE_MAP,
@@ -24,19 +24,26 @@ const DEFAULT_TTL = 1000 * 60 * 30; // 30 minutes
 const DETAIL_TTL = 1000 * 60 * 60 * 6; // 6 hours
 const OMDB_TTL = 1000 * 60 * 60 * 24; // 24 hours
 
-function getApiKeys() {
-  const tmdbApiKey = getSetting('TMDB_API_KEY') || process.env.TMDB_API_KEY?.trim() || '';
-  const tmdbReadToken = getSetting('TMDB_READ_TOKEN') || process.env.TMDB_READ_TOKEN?.trim() || '';
-  const omdbApiKey = getSetting('OMDB_API_KEY') || process.env.OMDB_API_KEY?.trim() || '';
-  const youtubeApiKey = getSetting('YOUTUBE_API_KEY') || process.env.YOUTUBE_API_KEY?.trim() || '';
+async function getApiKeys() {
+  const [dbTmdb, dbToken, dbOmdb, dbYt] = await Promise.all([
+    getSetting('TMDB_API_KEY'),
+    getSetting('TMDB_READ_TOKEN'),
+    getSetting('OMDB_API_KEY'),
+    getSetting('YOUTUBE_API_KEY'),
+  ]);
+  const tmdbApiKey = dbTmdb || process.env.TMDB_API_KEY?.trim() || '';
+  const tmdbReadToken = dbToken || process.env.TMDB_READ_TOKEN?.trim() || '';
+  const omdbApiKey = dbOmdb || process.env.OMDB_API_KEY?.trim() || '';
+  const youtubeApiKey = dbYt || process.env.YOUTUBE_API_KEY?.trim() || '';
   return { tmdbApiKey, tmdbReadToken, omdbApiKey, youtubeApiKey };
 }
 
-export function getApiStatus(region = 'IN'): ApiStatus {
-  const { tmdbApiKey, tmdbReadToken, omdbApiKey, youtubeApiKey } = getApiKeys();
+export async function getApiStatus(region = 'IN'): Promise<ApiStatus> {
+  const { tmdbApiKey, tmdbReadToken, omdbApiKey, youtubeApiKey } = await getApiKeys();
   const tmdbConfigured = Boolean(tmdbApiKey || tmdbReadToken);
   const omdbConfigured = Boolean(omdbApiKey);
   const youtubeConfigured = Boolean(youtubeApiKey);
+  const dbInfo = getDbInfo();
 
   return {
     mode: tmdbConfigured ? 'tmdb' : 'live-fallback',
@@ -44,7 +51,8 @@ export function getApiStatus(region = 'IN'): ApiStatus {
     omdbConfigured,
     youtubeConfigured,
     region,
-    database: 'sqlite',
+    database: dbInfo.driver,
+    persistent: dbInfo.persistent,
     message: tmdbConfigured
       ? omdbConfigured
         ? 'Connected to TMDB + OMDb (exact IMDb ratings & streaming providers active).'
@@ -75,7 +83,7 @@ async function fetchJson<T>(url: string, headers: Record<string, string> = {}, t
 }
 
 async function tmdbFetch<T>(endpoint: string, params: Record<string, string | number | undefined> = {}): Promise<T> {
-  const { tmdbApiKey, tmdbReadToken } = getApiKeys();
+  const { tmdbApiKey, tmdbReadToken } = await getApiKeys();
   if (!tmdbApiKey && !tmdbReadToken) {
     throw new Error('TMDB API key not configured');
   }
@@ -87,18 +95,18 @@ async function tmdbFetch<T>(endpoint: string, params: Record<string, string | nu
     }
   }
   const headers: Record<string, string> = {};
-  if (tmdbReadToken) {
-    headers.Authorization = `Bearer ${tmdbReadToken}`;
-  } else if (tmdbApiKey) {
+  if (tmdbApiKey) {
     url.searchParams.set('api_key', tmdbApiKey);
+  } else if (tmdbReadToken) {
+    headers.Authorization = `Bearer ${tmdbReadToken}`;
   }
 
   const cacheKey = `tmdb:${endpoint}:${url.searchParams.toString().replace(/api_key=[^&]+/, '')}`;
-  const cached = getCache<T>(cacheKey);
+  const cached = await getCache<T>(cacheKey);
   if (cached) return cached;
 
   const data = await fetchJson<T>(url.toString(), headers);
-  setCache(cacheKey, data, DEFAULT_TTL);
+  void setCache(cacheKey, data, DEFAULT_TTL);
   return data;
 }
 
@@ -385,11 +393,11 @@ interface OmdbResponse {
 }
 
 async function fetchOmdbEnrichment(params: { imdbId?: string | null; title?: string; year?: number | null }): Promise<OmdbResponse | null> {
-  const { omdbApiKey } = getApiKeys();
+  const { omdbApiKey } = await getApiKeys();
   if (!omdbApiKey) return null;
 
   const cacheKey = `omdb:${params.imdbId || ''}:${params.title || ''}:${params.year || ''}`;
-  const cached = getCache<OmdbResponse>(cacheKey);
+  const cached = await getCache<OmdbResponse>(cacheKey);
   if (cached) return cached;
 
   const url = new URL('https://www.omdbapi.com/');
@@ -406,7 +414,7 @@ async function fetchOmdbEnrichment(params: { imdbId?: string | null; title?: str
   try {
     const data = await fetchJson<OmdbResponse>(url.toString(), {}, 6000);
     if (data.Response === 'True') {
-      setCache(cacheKey, data, OMDB_TTL);
+      void setCache(cacheKey, data, OMDB_TTL);
       return data;
     }
   } catch {
@@ -416,12 +424,12 @@ async function fetchOmdbEnrichment(params: { imdbId?: string | null; title?: str
 }
 
 async function searchYoutubeTrailer(title: string, year: number | null): Promise<TrailerInfo | null> {
-  const { youtubeApiKey } = getApiKeys();
+  const { youtubeApiKey } = await getApiKeys();
   if (!youtubeApiKey) return null;
 
   const query = `${title} ${year || ''} official trailer`.trim();
   const cacheKey = `yt:v2:${query.toLowerCase()}`;
-  const cached = getCache<TrailerInfo | { none: true }>(cacheKey);
+  const cached = await getCache<TrailerInfo | { none: true }>(cacheKey);
   if (cached) return 'none' in cached ? null : cached;
 
   const url = new URL('https://www.googleapis.com/youtube/v3/search');
@@ -442,7 +450,7 @@ async function searchYoutubeTrailer(title: string, year: number | null): Promise
 
     const items = (data.items || []).filter((item) => item.id?.videoId);
     if (items.length === 0) {
-      setCache(cacheKey, { none: true }, DEFAULT_TTL);
+      void setCache(cacheKey, { none: true }, DEFAULT_TTL);
       return null;
     }
 
@@ -485,7 +493,7 @@ async function searchYoutubeTrailer(title: string, year: number | null): Promise
 
     if (scored.length === 0) {
       // Do NOT fall back to a random first video — return null cleanly!
-      setCache(cacheKey, { none: true }, DEFAULT_TTL);
+      void setCache(cacheKey, { none: true }, DEFAULT_TTL);
       return null;
     }
 
@@ -498,7 +506,7 @@ async function searchYoutubeTrailer(title: string, year: number | null): Promise
       url: `https://www.youtube.com/watch?v=${best.videoId}`,
       embedUrl: `https://www.youtube-nocookie.com/embed/${best.videoId}`,
     };
-    setCache(cacheKey, trailer, OMDB_TTL);
+    void setCache(cacheKey, trailer, OMDB_TTL);
     return trailer;
   } catch {
     return null;
@@ -625,14 +633,14 @@ function mapItunesRssEntry(entry: ItunesRssEntry, langCode = 'en'): { summary: M
   summary.moodTags = inferMoodTags(summary);
 
   // Cache item record so /api/movies/itunes:<id> resolves instantaneously
-  setCache(`itunes:rss-item:${id}`, { summary, appleUrl }, DETAIL_TTL);
+  void setCache(`itunes:rss-item:${id}`, { summary, appleUrl }, DETAIL_TTL);
   return { summary, appleUrl };
 }
 
 async function fetchItunesRss(country = 'us', limit = 30, genreId?: number, langCode = 'en'): Promise<MovieSummary[]> {
   const c = country.toLowerCase();
   const key = `itunes:rss:${c}:${genreId || 'all'}:${limit}`;
-  const cached = getCache<MovieSummary[]>(key);
+  const cached = await getCache<MovieSummary[]>(key);
   if (cached && cached.length > 0) return cached;
 
   const url = genreId
@@ -658,7 +666,7 @@ async function fetchItunesRss(country = 'us', limit = 30, genreId?: number, lang
       .filter((x): x is MovieSummary => x !== null);
 
     if (movies.length > 0) {
-      setCache(key, movies, DEFAULT_TTL);
+      void setCache(key, movies, DEFAULT_TTL);
     }
     return movies;
   } catch {
@@ -673,7 +681,7 @@ async function fetchWikipediaSummary(title: string, year?: number | null): Promi
 
   for (const slug of candidates) {
     const cacheKey = `wiki:${slug.toLowerCase()}`;
-    const cached = getCache<{ extract: string | null; thumbnail: string | null }>(cacheKey);
+    const cached = await getCache<{ extract: string | null; thumbnail: string | null }>(cacheKey);
     if (cached) return cached;
     try {
       const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(slug.replace(/\s+/g, '_'))}`;
@@ -693,7 +701,7 @@ async function fetchWikipediaSummary(title: string, year?: number | null): Promi
           extract: data.extract,
           thumbnail: data.originalimage?.source || data.thumbnail?.source || null,
         };
-        setCache(cacheKey, out, DETAIL_TTL);
+        void setCache(cacheKey, out, DETAIL_TTL);
         return out;
       }
     } catch {
@@ -717,7 +725,7 @@ async function fetchImdbSuggestions(query: string): Promise<ImdbSuggestionItem[]
   if (!q) return [];
   const first = q[0].replace(/[^a-z0-9]/, 'x') || 'x';
   const cacheKey = `imdbsug:${q}`;
-  const cached = getCache<ImdbSuggestionItem[]>(cacheKey);
+  const cached = await getCache<ImdbSuggestionItem[]>(cacheKey);
   if (cached) return cached;
 
   try {
@@ -727,7 +735,7 @@ async function fetchImdbSuggestions(query: string): Promise<ImdbSuggestionItem[]
       6000
     );
     const items = (data.d || []).filter((item) => item.id?.startsWith('tt') && (!item.q || item.q === 'feature'));
-    setCache(cacheKey, items, DEFAULT_TTL);
+    void setCache(cacheKey, items, DEFAULT_TTL);
     return items;
   } catch {
     return [];
@@ -812,7 +820,7 @@ async function fetchHomeFeedFresh(region = 'IN', favoriteGenres: string[] = []):
   const normRegion = (region || 'IN').toUpperCase();
   const regionLabel = REGION_LABEL_MAP[normRegion] || normRegion;
   const regionalLangs = REGION_LANG_MAP[normRegion] || ['en'];
-  const { tmdbApiKey, tmdbReadToken } = getApiKeys();
+  const { tmdbApiKey, tmdbReadToken } = await getApiKeys();
 
   if (tmdbApiKey || tmdbReadToken) {
     try {
@@ -993,7 +1001,7 @@ async function fetchHomeFeedFresh(region = 'IN', favoriteGenres: string[] = []):
   const topRated = prioritizeByRegion([...regionDrama, ...regionThriller, ...regionalFromImdb], intlGbTop, 24);
 
   // Optional OMDb enrichment for instant IMDb scores on hero items
-  const { omdbApiKey } = getApiKeys();
+  const { omdbApiKey } = await getApiKeys();
   if (omdbApiKey) {
     await Promise.all(
       trending.slice(0, 6).map(async (m) => {
@@ -1027,13 +1035,13 @@ export async function getHomeFeed(region = 'IN', favoriteGenres: string[] = []):
   const favKey = favoriteGenres.slice(0, 2).sort().join(',') || 'default';
   const cacheKey = `homefeed:v2:${normRegion}:${favKey}`;
 
-  const cached = getCacheWithStale<HomeFeedPayload>(cacheKey);
+  const cached = await getCacheWithStale<HomeFeedPayload>(cacheKey);
   if (cached) {
     // Stale-while-revalidate: serve instantly and refresh in background!
     if (cached.isStale && !inflightFeeds.has(cacheKey)) {
       const p = fetchHomeFeedFresh(normRegion, favoriteGenres)
         .then((fresh) => {
-          setCache(cacheKey, fresh, DEFAULT_TTL);
+          void setCache(cacheKey, fresh, DEFAULT_TTL);
           return fresh;
         })
         .finally(() => inflightFeeds.delete(cacheKey));
@@ -1047,7 +1055,7 @@ export async function getHomeFeed(region = 'IN', favoriteGenres: string[] = []):
 
   const p = fetchHomeFeedFresh(normRegion, favoriteGenres)
     .then((fresh) => {
-      setCache(cacheKey, fresh, DEFAULT_TTL);
+      void setCache(cacheKey, fresh, DEFAULT_TTL);
       return fresh;
     })
     .finally(() => inflightFeeds.delete(cacheKey));
@@ -1070,7 +1078,7 @@ export async function discoverAndSearch(
   totalResults: number;
 }> {
   const parsed = parseNaturalLanguageQuery(filters.query || '');
-  const { tmdbApiKey, tmdbReadToken } = getApiKeys();
+  const { tmdbApiKey, tmdbReadToken } = await getApiKeys();
 
   // Merge explicit UI filters with NLP-parsed signals
   const effectiveGenreIds = new Set<number>(parsed.genreIds);
@@ -1302,7 +1310,7 @@ export async function discoverAndSearch(
 
 export async function getMovieDetails(movieId: string, region = 'US'): Promise<MovieDetail> {
   const cacheKey = `detail:${movieId}:${region.toUpperCase()}`;
-  const cached = getCache<MovieDetail>(cacheKey);
+  const cached = await getCache<MovieDetail>(cacheKey);
   if (cached) return cached;
 
   if (movieId.startsWith('tmdb:')) {
@@ -1377,13 +1385,13 @@ export async function getMovieDetails(movieId: string, region = 'US'): Promise<M
       similar,
     };
 
-    setCache(cacheKey, detail, DETAIL_TTL);
+    void setCache(cacheKey, detail, DETAIL_TTL);
     return detail;
   }
 
   if (movieId.startsWith('itunes:')) {
     const rssId = movieId.replace('itunes:', '');
-    const cachedRss = getCache<{ summary: MovieSummary; appleUrl: string | null }>(`itunes:rss-item:${rssId}`);
+    const cachedRss = await getCache<{ summary: MovieSummary; appleUrl: string | null }>(`itunes:rss-item:${rssId}`);
 
     let summary = cachedRss?.summary || null;
     const appleUrl = cachedRss?.appleUrl || null;
@@ -1481,7 +1489,7 @@ export async function getMovieDetails(movieId: string, region = 'US'): Promise<M
       similar,
     };
 
-    setCache(cacheKey, detail, DETAIL_TTL);
+    void setCache(cacheKey, detail, DETAIL_TTL);
     return detail;
   }
 
@@ -1548,7 +1556,7 @@ export async function getMovieDetails(movieId: string, region = 'US'): Promise<M
       similar: similarFeed.slice(0, 12),
     };
 
-    setCache(cacheKey, detail, DETAIL_TTL);
+    void setCache(cacheKey, detail, DETAIL_TTL);
     return detail;
   }
 
@@ -1556,7 +1564,7 @@ export async function getMovieDetails(movieId: string, region = 'US'): Promise<M
 }
 
 export async function getOnboardingActors(region = 'US'): Promise<Array<{ id: string; name: string; imageUrl: string | null }>> {
-  const { tmdbApiKey, tmdbReadToken } = getApiKeys();
+  const { tmdbApiKey, tmdbReadToken } = await getApiKeys();
   if (tmdbApiKey || tmdbReadToken) {
     try {
       const res = await tmdbFetch<{

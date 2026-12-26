@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { db } from './db.js';
+import { dbAll, dbGet, dbRun } from './db.js';
 import type { UserRecord } from './types.js';
 
 export const SESSION_COOKIE_NAME = 'watchiq_session';
@@ -59,7 +59,9 @@ export function verifySessionToken(token: string | undefined): TokenPayload | nu
   if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return null;
 
   try {
-    const payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as TokenPayload;
+    const payload = JSON.parse(
+      Buffer.from(encodedPayload, 'base64url').toString('utf8')
+    ) as TokenPayload;
     if (!payload.sub || typeof payload.exp !== 'number' || Date.now() > payload.exp) {
       return null;
     }
@@ -71,10 +73,11 @@ export function verifySessionToken(token: string | undefined): TokenPayload | nu
 
 export function setSessionCookie(res: Response, user: UserRecord): void {
   const token = signSessionToken(user);
+  const isSecure = process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL);
   res.cookie(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    secure: isSecure,
     maxAge: SESSION_MAX_AGE_MS,
     path: '/',
   });
@@ -84,22 +87,19 @@ export function clearSessionCookie(res: Response): void {
   res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
 }
 
-export function getUserById(userId: string): UserRecord | null {
-  const row = db
-    .prepare(
-      `SELECT id, email, display_name, is_guest, region, created_at
-       FROM users WHERE id = ?`
-    )
-    .get(userId) as
-    | {
-        id: string;
-        email: string | null;
-        display_name: string;
-        is_guest: number;
-        region: string;
-        created_at: string;
-      }
-    | undefined;
+export async function getUserById(userId: string): Promise<UserRecord | null> {
+  const row = await dbGet<{
+    id: string;
+    email: string | null;
+    display_name: string;
+    is_guest: number;
+    region: string;
+    created_at: string;
+  }>(
+    `SELECT id, email, display_name, is_guest, region, created_at
+     FROM users WHERE id = ?`,
+    [userId]
+  );
   if (!row) return null;
   return {
     id: row.id,
@@ -111,31 +111,30 @@ export function getUserById(userId: string): UserRecord | null {
   };
 }
 
-export function createGuestUser(defaultRegion = 'IN'): UserRecord {
+export async function createGuestUser(defaultRegion = 'IN'): Promise<UserRecord> {
   const id = `guest_${crypto.randomUUID()}`;
   const now = new Date().toISOString();
   const displayName = 'Cinema Guest';
-  db.prepare(
+  await dbRun(
     `INSERT INTO users (id, email, password_hash, password_salt, display_name, is_guest, region, created_at)
-     VALUES (?, NULL, NULL, NULL, ?, 1, ?, ?)`
-  ).run(id, displayName, defaultRegion, now);
+     VALUES (?, NULL, NULL, NULL, ?, 1, ?, ?)`,
+    [id, displayName, defaultRegion, now]
+  );
 
-  db.prepare(
+  await dbRun(
     `INSERT INTO user_preferences (user_id, onboarding_completed, favorite_genres, favorite_languages, favorite_actors, favorite_movies, region, updated_at)
-     VALUES (?, 0, '[]', '[]', '[]', '[]', ?, ?)`
-  ).run(id, defaultRegion, now);
+     VALUES (?, 0, '[]', '[]', '[]', '[]', ?, ?)`,
+    [id, defaultRegion, now]
+  );
 
   return { id, email: null, displayName, isGuest: true, region: defaultRegion, createdAt: now };
 }
 
-export function migrateGuestData(guestUserId: string, targetUserId: string): void {
+export async function migrateGuestData(guestUserId: string, targetUserId: string): Promise<void> {
   if (guestUserId === targetUserId) return;
   const now = new Date().toISOString();
 
-  // Merge watchlist items without overwriting existing target items
-  const guestItems = db
-    .prepare('SELECT * FROM watchlist_items WHERE user_id = ?')
-    .all(guestUserId) as Array<{
+  const guestItems = await dbAll<{
     movie_id: string;
     movie_json: string;
     in_watchlist: number;
@@ -146,52 +145,52 @@ export function migrateGuestData(guestUserId: string, targetUserId: string): voi
     review_note: string | null;
     watched_at: string | null;
     updated_at: string;
-  }>;
-
-  const insertWatch = db.prepare(`
-    INSERT OR IGNORE INTO watchlist_items
-    (user_id, movie_id, movie_json, in_watchlist, watched, liked, disliked, personal_rating, review_note, watched_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  }>('SELECT * FROM watchlist_items WHERE user_id = ?', [guestUserId]);
 
   for (const item of guestItems) {
-    insertWatch.run(
-      targetUserId,
-      item.movie_id,
-      item.movie_json,
-      item.in_watchlist,
-      item.watched,
-      item.liked,
-      item.disliked,
-      item.personal_rating,
-      item.review_note,
-      item.watched_at,
-      item.updated_at || now
+    await dbRun(
+      `INSERT INTO watchlist_items
+       (user_id, movie_id, movie_json, in_watchlist, watched, liked, disliked, personal_rating, review_note, watched_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (user_id, movie_id) DO NOTHING`,
+      [
+        targetUserId,
+        item.movie_id,
+        item.movie_json,
+        item.in_watchlist,
+        item.watched,
+        item.liked,
+        item.disliked,
+        item.personal_rating,
+        item.review_note,
+        item.watched_at,
+        item.updated_at || now,
+      ]
     );
   }
 
-  // Transfer collections
-  db.prepare('UPDATE collections SET user_id = ? WHERE user_id = ?').run(targetUserId, guestUserId);
+  await dbRun('UPDATE collections SET user_id = ? WHERE user_id = ?', [targetUserId, guestUserId]);
 
-  // Copy onboarding preferences if target hasn't completed onboarding yet
-  const guestPref = db
-    .prepare('SELECT * FROM user_preferences WHERE user_id = ?')
-    .get(guestUserId) as
-    | {
-        onboarding_completed: number;
-        favorite_genres: string;
-        favorite_languages: string;
-        favorite_actors: string;
-        favorite_movies: string;
-        region: string;
-      }
-    | undefined;
-  const targetPref = db
-    .prepare('SELECT onboarding_completed FROM user_preferences WHERE user_id = ?')
-    .get(targetUserId) as { onboarding_completed: number } | undefined;
+  const guestPref = await dbGet<{
+    onboarding_completed: number;
+    favorite_genres: string;
+    favorite_languages: string;
+    favorite_actors: string;
+    favorite_movies: string;
+    region: string;
+  }>('SELECT * FROM user_preferences WHERE user_id = ?', [guestUserId]);
 
-  if (guestPref && guestPref.onboarding_completed && (!targetPref || !targetPref.onboarding_completed)) {
-    db.prepare(
+  const targetPref = await dbGet<{ onboarding_completed: number }>(
+    'SELECT onboarding_completed FROM user_preferences WHERE user_id = ?',
+    [targetUserId]
+  );
+
+  if (
+    guestPref &&
+    guestPref.onboarding_completed &&
+    (!targetPref || !targetPref.onboarding_completed)
+  ) {
+    await dbRun(
       `INSERT INTO user_preferences (user_id, onboarding_completed, favorite_genres, favorite_languages, favorite_actors, favorite_movies, region, updated_at)
        VALUES (?, 1, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(user_id) DO UPDATE SET
@@ -201,15 +200,16 @@ export function migrateGuestData(guestUserId: string, targetUserId: string): voi
          favorite_actors = excluded.favorite_actors,
          favorite_movies = excluded.favorite_movies,
          region = excluded.region,
-         updated_at = excluded.updated_at`
-    ).run(
-      targetUserId,
-      guestPref.favorite_genres,
-      guestPref.favorite_languages,
-      guestPref.favorite_actors,
-      guestPref.favorite_movies,
-      guestPref.region,
-      now
+         updated_at = excluded.updated_at`,
+      [
+        targetUserId,
+        guestPref.favorite_genres,
+        guestPref.favorite_languages,
+        guestPref.favorite_actors,
+        guestPref.favorite_movies,
+        guestPref.region,
+        now,
+      ]
     );
   }
 }
@@ -218,21 +218,32 @@ export interface AuthenticatedRequest extends Request {
   user?: UserRecord;
 }
 
-export function attachOptionalUser(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
+export function attachOptionalUser(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction
+): void {
   const token = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const payload = verifySessionToken(token);
-  if (payload) {
-    const user = getUserById(payload.sub);
-    if (user) {
-      req.user = user;
-    }
+  if (!payload) {
+    next();
+    return;
   }
-  next();
+  getUserById(payload.sub)
+    .then((user) => {
+      if (user) req.user = user;
+      next();
+    })
+    .catch(() => next());
 }
 
-export function ensureUser(req: AuthenticatedRequest, res: Response, defaultRegion = 'IN'): UserRecord {
+export async function ensureUser(
+  req: AuthenticatedRequest,
+  res: Response,
+  defaultRegion = 'IN'
+): Promise<UserRecord> {
   if (req.user) return req.user;
-  const guest = createGuestUser(defaultRegion);
+  const guest = await createGuestUser(defaultRegion);
   setSessionCookie(res, guest);
   req.user = guest;
   return guest;

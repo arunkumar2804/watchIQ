@@ -102,8 +102,11 @@ export function SettingsModal({
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-            <Database size={15} color="var(--accent-emerald)" />
-            Storage: SQLite Persistent DB ({apiStatus?.dbPath || 'watchiq.sqlite'})
+            <Database
+              size={15}
+              color={apiStatus?.persistent === false ? '#fb7185' : 'var(--accent-emerald)'}
+            />
+            Storage: {apiStatus?.dbPath || (apiStatus?.database === 'postgres' ? 'PostgreSQL Cloud DB' : 'SQLite Persistent DB')}
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginTop: 4 }}>
             <span className={`badge ${apiStatus?.tmdbConfigured ? 'badge-emerald' : 'badge-neutral'}`}>
